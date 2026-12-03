@@ -70,6 +70,7 @@ func New(cfg config.Config, pool *sql.DB, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET /api/vpn/cert/dns", h.authed(authOpts{superOnly: true}, h.vpnCertDNSList))
 	mux.HandleFunc("GET /api/vpn/ca.crt", h.vpnPublicCACert)
 	mux.HandleFunc("POST /api/admin/vpn/mesh/batch", h.authed(authOpts{}, h.vpnAdminMeshBatch))
+	mux.HandleFunc("POST /api/admin/vpn/mesh/selfcheck", h.authed(authOpts{}, h.vpnMeshSelfCheck))
 	mux.HandleFunc("GET /api/admin/vpn/mesh", h.authed(authOpts{}, h.vpnAdminMesh))
 	mux.HandleFunc("GET /api/admin/vpn/nodes", h.authed(authOpts{}, h.vpnAdminNodes))
 	mux.HandleFunc("POST /api/admin/vpn/nodes", h.authed(authOpts{}, h.vpnAdminNodes))

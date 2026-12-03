@@ -1,4 +1,4 @@
-﻿// ProxyPilot VPN 客户端 1.0（联调用 CLI）
+// ProxyPilot VPN 客户端 1.0（联调用 CLI）
 //
 // 流程：门户令牌 → 已绑定节点 → /api/portal/vpn/connect 换取连接 JWT →
 // HTTP/3 鉴权 → QUIC DATAGRAM 发送 DNS 探测包，验证节点数据面。
@@ -297,6 +297,7 @@ type meshReport struct {
 	State     string `json:"state"`
 	Endpoint  string `json:"endpoint,omitempty"`
 	LastError string `json:"last_error,omitempty"`
+	Version   string `json:"version,omitempty"`
 }
 
 func (s *meshState) setConn(conn *quic.Conn, endpoint string, handshake time.Duration) {
@@ -345,6 +346,7 @@ func (s *meshState) report() meshReport {
 		State:     state,
 		Endpoint:  s.endpoint,
 		LastError: lastErr,
+		Version:   Version,
 	}
 }
 

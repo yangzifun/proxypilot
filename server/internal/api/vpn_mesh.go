@@ -19,7 +19,8 @@ func (h *handlers) vpnAdminMesh(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := h.db.QueryContext(r.Context(),
 		`SELECT s.id, s.name, m.mesh_ip4, m.domain, m.state, m.transport, m.rtt_ms, m.last_seen,
-		        COALESCE(s.agent_version, ''), COALESCE(s.agent_last_seen, 0), COALESCE(s.last_status,'')
+		        COALESCE(s.agent_version, ''), COALESCE(s.agent_last_seen, 0), COALESCE(s.last_status,''),
+		        COALESCE(m.client_version,''), COALESCE(m.last_handshake_at,0), COALESCE(m.last_error,'')
 		   FROM vpn_mesh_nodes m
 		   JOIN servers s ON s.id = m.server_id
 		  ORDER BY s.id`)
@@ -41,13 +42,17 @@ func (h *handlers) vpnAdminMesh(w http.ResponseWriter, r *http.Request) {
 		AgentVersion  string `json:"agent_version"`
 		AgentLastSeen int64  `json:"agent_last_seen"`
 		ServerStatus  string `json:"server_status"`
+		ClientVersion string `json:"client_version"`
+		LastHandshake int64  `json:"last_handshake_at"`
+		LastError     string `json:"last_error"`
 	}
 	now := time.Now().UnixMilli()
 	out := make([]member, 0, 32)
 	for rows.Next() {
 		var m member
 		if err := rows.Scan(&m.ID, &m.Name, &m.MeshIPv4, &m.Domain, &m.State, &m.Transport,
-			&m.RTTms, &m.LastSeen, &m.AgentVersion, &m.AgentLastSeen, &m.ServerStatus); err != nil {
+			&m.RTTms, &m.LastSeen, &m.AgentVersion, &m.AgentLastSeen, &m.ServerStatus,
+			&m.ClientVersion, &m.LastHandshake, &m.LastError); err != nil {
 			continue
 		}
 		m.State = meshDisplayState(m.State, m.LastSeen, m.AgentLastSeen, now, m.ServerStatus)

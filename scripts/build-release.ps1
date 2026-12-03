@@ -37,7 +37,9 @@ $agentGo  = Join-Path $root 'agent/internal/agent/agent.go'
 $agentVer = (Select-String -Path $agentGo -Pattern 'const Version = "([^"]+)"').Matches[0].Groups[1].Value
 $clientGo = Join-Path $root 'vpnclient/main.go'
 $clientVer = (Select-String -Path $clientGo -Pattern 'const Version = "([^"]+)"').Matches[0].Groups[1].Value
-Step "版本：面板 $panelVer / Agent $agentVer / 客户端 $clientVer"
+$tunnelGo = Join-Path $root 'tunnel/cmd/pp-tunnel-node/main.go'
+$tunnelVer = (Select-String -Path $tunnelGo -Pattern 'var Version = "([^"]+)"').Matches[0].Groups[1].Value
+Step "版本：面板 $panelVer / Agent $agentVer / VPN/组网客户端 $clientVer / 隧道节点 $tunnelVer"
 
 if (-not (Test-Path $out)) { New-Item -ItemType Directory -Path $out | Out-Null }
 
@@ -114,6 +116,32 @@ Build-Go -Dir $vcDir -Goos linux  -Goarch arm64 -Out (Join-Path $out "proxypilot
 Build-Go -Dir $vcDir -Goos darwin -Goarch amd64 -Out (Join-Path $out "proxypilot-vpn-$clientVer-darwin-amd64")
 Build-Go -Dir $vcDir -Goos darwin -Goarch arm64 -Out (Join-Path $out "proxypilot-vpn-$clientVer-darwin-arm64")
 
+Step '隧道节点 / 组网客户端'
+$tunDir = Join-Path $root 'tunnel'
+Build-Go -Dir $tunDir -Pkg './cmd/pp-tunnel-node' -Goos linux -Goarch amd64 `
+    -LdFlags "-X main.Version=$tunnelVer -s -w" -Out (Join-Path $out "pp-tunnel-node-$tunnelVer-linux-amd64")
+Build-Go -Dir $tunDir -Pkg './cmd/pp-tunnel-node' -Goos linux -Goarch arm64 `
+    -LdFlags "-X main.Version=$tunnelVer -s -w" -Out (Join-Path $out "pp-tunnel-node-$tunnelVer-linux-arm64")
+
+# 组网客户端复用 vpnclient 的 CLI 模式（-mesh-token），不打包桌面/安装器 tag。
+$vcDir = Join-Path $root 'vpnclient'
+Build-Go -Dir $vcDir -Goos linux -Goarch amd64 -Out (Join-Path $out "pp-mesh-client-$clientVer-linux-amd64")
+Build-Go -Dir $vcDir -Goos linux -Goarch arm64 -Out (Join-Path $out "pp-mesh-client-$clientVer-linux-arm64")
+
+Step '同步 agent-dist（组网/隧道客户端避免手工替换）'
+$agentDist = Join-Path $out 'agent-dist'
+if (-not (Test-Path $agentDist)) { New-Item -ItemType Directory -Path $agentDist | Out-Null }
+# 保持 agent-dist 内不带版本号的稳定文件名（安装/自动升级脚本按固定 URL 下载）。
+foreach ($arch in @('amd64', 'arm64')) {
+    Copy-Item (Join-Path $out "proxypilot-agent-$agentVer-linux-$arch") (Join-Path $agentDist "proxypilot-agent-linux-$arch") -Force
+    Copy-Item (Join-Path $out "pp-tunnel-node-$tunnelVer-linux-$arch") (Join-Path $agentDist "pp-tunnel-node-linux-$arch") -Force
+    Copy-Item (Join-Path $out "pp-mesh-client-$clientVer-linux-$arch") (Join-Path $agentDist "pp-mesh-client-linux-$arch") -Force
+}
+# 兼容旧脚本的固定 URL：默认放 amd64 版本。
+Copy-Item (Join-Path $out "pp-tunnel-node-$tunnelVer-linux-amd64") (Join-Path $agentDist 'pp-tunnel-node') -Force
+Copy-Item (Join-Path $out "pp-mesh-client-$clientVer-linux-amd64") (Join-Path $agentDist 'pp-mesh-client') -Force
+Ok 'agent-dist 已同步（含无版本号默认文件）'
+
 Step '脚本与文档'
 Copy-Item (Join-Path $root 'deploy/install.sh')     $out -Force
 Copy-Item (Join-Path $root 'deploy/upgrade.sh')     $out -Force
@@ -141,6 +169,8 @@ if (-not $KeepOld) {
     Step '清理旧版本产物（保留本次版本，-KeepOld 可关闭）'
     $families = @(
         @{ Name = '客户端'; Pattern = '^proxypilot-vpn-([0-9.]+)-'; Keep = $clientVer },
+        @{ Name = '隧道节点'; Pattern = '^pp-tunnel-node-([0-9.]+)-'; Keep = $tunnelVer },
+        @{ Name = '组网客户端'; Pattern = '^pp-mesh-client-([0-9.]+)-'; Keep = $clientVer },
         @{ Name = 'Agent';  Pattern = '^proxypilot-agent-([0-9.]+)-'; Keep = $agentVer },
         @{ Name = '面板';   Pattern = '^proxypilot-(V[0-9.]+)-linux-'; Keep = $panelVer },
         @{ Name = '桌面壳'; Pattern = '^pp-app-([0-9.]+)[.]exe$'; Keep = $clientVer }
@@ -185,6 +215,8 @@ $manifest += "ProxyPilot 发布包"
 $manifest += "面板版本 : $panelVer"
 $manifest += "Agent    : $agentVer"
 $manifest += "客户端   : $clientVer"
+$manifest += "隧道节点 : $tunnelVer"
+$manifest += "组网客户端: $clientVer（pp-mesh-client）"
 $manifest += "构建时间 : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 $manifest += ""
 $manifest += "文件清单："

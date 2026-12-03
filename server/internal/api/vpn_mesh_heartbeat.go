@@ -19,6 +19,7 @@ type meshHeartbeatBody struct {
 	State     string `json:"state"`
 	Endpoint  string `json:"endpoint"`
 	LastError string `json:"last_error"`
+	Version   string `json:"version"`
 }
 
 // meshHeartbeatTokenAllowed 只有组网令牌（签发时 Network=mesh）可用于心跳。
@@ -81,14 +82,18 @@ func (h *handlers) vpnMeshHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if len(transport) > 16 {
 		transport = transport[:16]
 	}
+	clientVersion := normalizeMeshClientVersion(body.Version)
+	lastError := normalizeMeshClientError(body.LastError)
 
 	ip := strings.TrimSpace(claims.IPv4)
 	now := time.Now().UnixMilli()
 
 	update := func(where string, key any) (int64, error) {
 		res, err := h.db.ExecContext(r.Context(),
-			`UPDATE vpn_mesh_nodes SET state = ?, last_seen = ?, updated_at = ?, rtt_ms = ?, transport = ?
-			  WHERE `+where, state, now, now, rtt, transport, key)
+			`UPDATE vpn_mesh_nodes SET state = ?, last_seen = ?, updated_at = ?, rtt_ms = ?, transport = ?,
+			        client_version = COALESCE(NULLIF(?, ''), client_version),
+			        last_handshake_at = ?, last_error = ?
+			  WHERE `+where, state, now, now, rtt, transport, clientVersion, now, lastError, key)
 		if err != nil {
 			return 0, err
 		}
@@ -137,12 +142,15 @@ func (h *handlers) vpnMeshHeartbeat(w http.ResponseWriter, r *http.Request) {
 			domain = s.ServerMeshDomain
 		}
 		_, err = h.db.ExecContext(r.Context(),
-			`INSERT INTO vpn_mesh_nodes (server_id, mesh_ip4, domain, state, transport, rtt_ms, last_seen, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`INSERT INTO vpn_mesh_nodes (server_id, mesh_ip4, domain, state, transport, rtt_ms, last_seen, updated_at,
+			                           client_version, last_handshake_at, last_error)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON DUPLICATE KEY UPDATE mesh_ip4 = VALUES(mesh_ip4), domain = VALUES(domain), state = VALUES(state),
 			                         transport = VALUES(transport), rtt_ms = VALUES(rtt_ms),
-			                         last_seen = VALUES(last_seen), updated_at = VALUES(updated_at)`,
-			claims.NodeID, ip, domain, state, transport, rtt, now, now)
+			                         last_seen = VALUES(last_seen), updated_at = VALUES(updated_at),
+			                         client_version = COALESCE(NULLIF(VALUES(client_version), ''), client_version),
+			                         last_handshake_at = VALUES(last_handshake_at), last_error = VALUES(last_error)`,
+			claims.NodeID, ip, domain, state, transport, rtt, now, now, clientVersion, now, lastError)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "补登组网成员失败")
 			return
@@ -155,7 +163,10 @@ func (h *handlers) vpnMeshHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "组网成员不存在")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": ip, "rtt_ms": rtt, "state": state})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "ip": ip, "rtt_ms": rtt, "state": state,
+		"version": clientVersion, "last_handshake_at": now, "last_error": lastError,
+	})
 }
 
 // meshHeartbeatState 只允许客户端明确上报 down 时为 down，其它（含空）按 up。
@@ -164,4 +175,12 @@ func meshHeartbeatState(raw string) string {
 		return "down"
 	}
 	return "up"
+}
+
+func normalizeMeshClientVersion(raw string) string {
+	return truncateRunes(strings.TrimSpace(raw), 64)
+}
+
+func normalizeMeshClientError(raw string) string {
+	return truncateRunes(strings.TrimSpace(raw), 500)
 }
