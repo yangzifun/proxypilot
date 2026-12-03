@@ -73,10 +73,7 @@ func (h *handlers) vpnMeshHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if rtt > 60000 {
 		rtt = 60000
 	}
-	state := "up"
-	if strings.EqualFold(body.State, "down") {
-		state = "down"
-	}
+	state := meshHeartbeatState(body.State)
 	transport := strings.TrimSpace(body.Transport)
 	if transport == "" {
 		transport = "masque"
@@ -159,4 +156,12 @@ func (h *handlers) vpnMeshHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": ip, "rtt_ms": rtt, "state": state})
+}
+
+// meshHeartbeatState 只允许客户端明确上报 down 时为 down，其它（含空）按 up。
+func meshHeartbeatState(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "down") {
+		return "down"
+	}
+	return "up"
 }

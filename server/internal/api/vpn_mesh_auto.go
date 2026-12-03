@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -19,33 +21,81 @@ func meshTLSArg(verify bool, caPEM string) string {
 	return "-insecure"
 }
 
+// meshAutoRepairHook 便于测试 cron 选择逻辑，不触发真实 signer/agent。
+var meshAutoRepairHook = func(h *handlers, ctx context.Context, srv *agentServer) {
+	h.autoMeshTask(ctx, srv)
+}
+
+const (
+	meshFreshMs        = int64(60 * 1000)
+	meshTaskCooldownMs = int64(5 * 60 * 1000)
+	meshRepairGateMs   = int64(5 * 60 * 1000)
+)
+
+// meshMemberNeedsRepair 决定是否自动重装 mesh 客户端。
+// - up 且 last_seen 新鲜：跳过；
+// - 有 pending/sent auto-mesh 任务：跳过（无论成员状态）；
+// - pending 成员但任务已结束时仍可重试；
+// - down / 无 last_seen / 过期：允许；
+// - 最近 auto-mesh 任务在冷却窗口内：跳过（force 手工重下发可绕过）。
+func meshMemberNeedsRepair(exists bool, state string, lastSeen, now int64, pendingTask bool, lastTaskAt int64, force bool) bool {
+	if pendingTask {
+		return false
+	}
+	if !force {
+		if exists && strings.EqualFold(strings.TrimSpace(state), "up") && lastSeen > 0 && now-lastSeen <= meshFreshMs {
+			return false
+		}
+		if lastTaskAt > 0 && now-lastTaskAt < meshTaskCooldownMs {
+			return false
+		}
+	}
+	return true
+}
+
 // autoMeshTask 在 Agent 轮询时自动为新服务器下发组网客户端（无需手工部署）。
 func (h *handlers) autoMeshTask(ctx context.Context, srv *agentServer) {
 	h.autoMeshTaskForce(ctx, srv, false)
 }
 
-// autoMeshTaskForce 下发组网客户端；force=true 时对已登记成员也重新下发（用于修复）。
+// autoMeshTaskForce 下发组网客户端；force=true 时对已登记成员也重新下发（手工修复）。
 func (h *handlers) autoMeshTaskForce(ctx context.Context, srv *agentServer, force bool) {
 	if srv == nil || strings.TrimSpace(h.settingValue(ctx, settingAgentMeshEnabled)) != "1" {
 		return
 	}
-	if !force {
-		var joined int
-		_ = h.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM vpn_mesh_nodes WHERE server_id = ? AND mesh_ip4 <> ''`, srv.ID).Scan(&joined)
-		if joined > 0 {
-			return
-		}
-	}
-	var n int
-	_ = h.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM agent_tasks WHERE server_id = ? AND status IN ('pending','sent') AND payload LIKE '%pp-mesh-client%'`,
-		srv.ID).Scan(&n)
-	if n > 0 {
+	now := time.Now().UnixMilli()
+
+	// 1) 成员当前状态：up 只由 mesh 心跳产生，不能作为“已安装成功”的依据。
+	exists := true
+	var state string
+	var lastSeen int64
+	err := h.db.QueryRowContext(ctx,
+		`SELECT state, COALESCE(last_seen,0) FROM vpn_mesh_nodes WHERE server_id = ? LIMIT 1`, srv.ID).
+		Scan(&state, &lastSeen)
+	if errors.Is(err, sql.ErrNoRows) {
+		exists = false
+	} else if err != nil {
 		return
 	}
 
-	// 组网地址由服务端分配并登记，注册后固定不变。
+	// 2) pending/sent 的 auto-mesh 任务：不重复排队。
+	var pendingTask int64
+	_ = h.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM agent_tasks
+		  WHERE server_id = ? AND status IN ('pending','sent')
+		    AND (actor = 'auto-mesh' OR payload LIKE '%pp-mesh-client%')`, srv.ID).Scan(&pendingTask)
+
+	// 3) 最近一次 auto-mesh 任务（成功/失败都参与冷却，避免每轮 Agent 轮询刷任务）。
+	var lastTaskAt int64
+	_ = h.db.QueryRowContext(ctx,
+		`SELECT COALESCE(created_at,0) FROM agent_tasks
+		  WHERE server_id = ? AND actor = 'auto-mesh' ORDER BY id DESC LIMIT 1`, srv.ID).Scan(&lastTaskAt)
+
+	if !meshMemberNeedsRepair(exists, state, lastSeen, now, pendingTask > 0, lastTaskAt, force) {
+		return
+	}
+
+	// 4) 分配/复用固定 mesh IP（已有登记地址永不重分配）。
 	ip, err := h.mountMeshIP(ctx, srv.ID)
 	if err != nil || ip == "" {
 		h.log.Warn("分配组网地址失败", "server", srv.ID, "err", err)
@@ -64,10 +114,6 @@ func (h *handlers) autoMeshTaskForce(ctx context.Context, srv *agentServer, forc
 	}
 
 	endpoints := meshEndpoints(h.settingValue(ctx, settingAgentMeshCenter))
-	// 审计中-05：组网客户端默认校验 TLS（-ca <平台 CA>），不再使用 -insecure。
-	// 前提：节点上的 pp-mesh-client 必须是支持 -ca 参数的版本（vpnclient ≥1.0）；
-	// 老节点不会被自动改动，只有新建/强制重下发组网时才会用新 unit。若上游分发
-	// 目录里仍是旧客户端，可把 agent_mesh_tls_verify 设为 0 临时回退。
 	tlsArg := "-insecure"
 	caBlock := ""
 	if h.settingBool(ctx, settingAgentMeshTLSVerify, true) {
@@ -93,7 +139,7 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target`, ip, endpoints, tlsArg)
 	script := fmt.Sprintf(`set -e
-mkdir -p /opt/proxypilot/mesh /etc/proxypilot
+mkdir -p /opt/proxypilot/mesh /etc/proxypilot /etc/proxypilot/mesh
 curl -fsSL https://proxypilot.yangzifun.org/agent-dist/pp-mesh-client -o /tmp/pp-mesh-client.new
 chmod 755 /tmp/pp-mesh-client.new
 mv -f /tmp/pp-mesh-client.new /opt/proxypilot/mesh/pp-mesh-client
@@ -107,7 +153,7 @@ systemctl daemon-reload
 systemctl reset-failed pp-mesh-client 2>/dev/null || true
 systemctl enable pp-mesh-client
 systemctl restart pp-mesh-client
-sleep 3
+sleep 2
 systemctl is-active pp-mesh-client`, token, caBlock, unit)
 
 	payload := map[string]any{
@@ -118,13 +164,57 @@ systemctl is-active pp-mesh-client`, token, caBlock, unit)
 	}
 	if _, _, msg := h.agentQueueTask(ctx, srv, "exec", 0, payload, "auto-mesh"); msg != "" {
 		h.log.Warn("自动组网任务入队失败", "server", srv.ID, "err", msg)
+		_, _ = h.db.ExecContext(ctx,
+			`UPDATE vpn_mesh_nodes SET state = 'down', updated_at = ? WHERE server_id = ?`, nowMillis(), srv.ID)
 		return
 	}
-	now := time.Now().UnixMilli()
+	// 只有 mesh 心跳能写 up；注册/重下发一律 pending（或 down，若后续失败）。
 	_, _ = h.db.ExecContext(ctx,
 		`INSERT INTO vpn_mesh_nodes (server_id, mesh_ip4, domain, state, transport, rtt_ms, last_seen, updated_at)
-		 VALUES (?, ?, 'vpncenter.yzfn.top', 'up', 'masque', 0, ?, ?)
-		 ON DUPLICATE KEY UPDATE domain = VALUES(domain), updated_at = VALUES(updated_at)`,
-		srv.ID, ip, now, now)
+		 VALUES (?, ?, 'vpncenter.yzfn.top', 'pending', 'masque', 0, 0, ?)
+		 ON DUPLICATE KEY UPDATE mesh_ip4 = VALUES(mesh_ip4), domain = VALUES(domain),
+		                         state = 'pending', rtt_ms = 0, last_seen = 0, updated_at = VALUES(updated_at)`,
+		srv.ID, ip, nowMillis())
 }
 
+// cronMeshRepair 每 5 分钟巡检在线节点：无成员/down/pending 超时/last_seen 过期则自动重装。
+func (h *handlers) cronMeshRepair(ctx context.Context, now int64) {
+	if strings.TrimSpace(h.settingValue(ctx, settingAgentMeshEnabled)) != "1" {
+		return
+	}
+	last := int64(intOrJS(h.getSetting(ctx, "agent_mesh_repair_at", "0"), 0, 0, 1<<60))
+	if now-last < meshRepairGateMs {
+		return
+	}
+	_ = h.putSetting(ctx, "agent_mesh_repair_at", itoa64(now))
+	h.invalidateSettings()
+
+	rows, err := h.db.QueryContext(ctx,
+		`SELECT s.id, s.name, COALESCE(m.state,''), COALESCE(m.last_seen,0), COALESCE(m.mesh_ip4,'')
+		   FROM servers s
+		   LEFT JOIN vpn_mesh_nodes m ON m.server_id = s.id
+		  WHERE s.enabled = 1 AND s.link_mode <> 'local'
+		    AND COALESCE(s.last_status,'') = 'online'
+		  ORDER BY s.id LIMIT 500`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id       int64
+			name     string
+			state    string
+			lastSeen int64
+			ip       string
+		)
+		if rows.Scan(&id, &name, &state, &lastSeen, &ip) != nil {
+			continue
+		}
+		if ip != "" && strings.EqualFold(state, "up") && lastSeen > 0 && now-lastSeen <= meshFreshMs {
+			continue
+		}
+		// autoMeshTask 内部还有任务去重/冷却，避免重复排队。
+		meshAutoRepairHook(h, ctx, &agentServer{ID: id, Name: name})
+	}
+}

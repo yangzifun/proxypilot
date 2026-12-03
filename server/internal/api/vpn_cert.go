@@ -856,11 +856,13 @@ func (h *handlers) installLocalCert(cert *storedCert, kind string) (bool, error)
 		}
 	}
 	for i, dir := range dirs {
-		certPEM := cert.CertPEM
+		// 所有 TLS 证书文件都必须携带完整链：组网中心已改为平台 ACME 通配证书，
+		// 只写叶子证书会让新节点/续期后的客户端报
+		// x509: certificate signed by unknown authority。
+		certPEM := cert.CertPEM + cert.ChainPEM
 		certName, keyName := "cert.pem", "key.pem"
 		if kind == "vpn" && i == 1 {
 			// sing-box 使用 cert.crt/private.key，并带完整链。
-			certPEM = cert.CertPEM + cert.ChainPEM
 			certName, keyName = "cert.crt", "private.key"
 		}
 		if err := installCertToDir(dir, certName, keyName, certPEM, cert.KeyPEM); err != nil {

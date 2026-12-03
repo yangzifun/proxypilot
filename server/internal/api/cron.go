@@ -79,6 +79,7 @@ func (h *handlers) runCronOnce(ctx context.Context) {
 	h.cronCDNPreferred(ctx, now)
 	h.cronCertLifecycle(ctx, now)
 	h.cronBatchApplyTimeouts(ctx, now)
+	h.cronMeshRepair(ctx, now)
 	h.cronTrafficReset(ctx, now)
 }
 
